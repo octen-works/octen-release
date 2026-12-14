@@ -4,8 +4,79 @@ on:
     branches: [main]
     paths: ["verifica/**"]
 permissions: {}
+concurrency:
+  group: verifica-prd-p01
+  cancel-in-progress: false
 jobs:
-  verifica:
+  ensaio:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: prd-p01
+    env:
+      TOK: ${{ secrets.SPIKE_COOLIFY_TOKEN }}
+      BASE: ${{ secrets.SPIKE_COOLIFY_URL }}
+      APP_HASH: a3b7584927a018e0a40cf9632eb4adb76f756a829346974807f1da74102b0e91
+      DB_HASH: 9041bbda320a068a338b41af093f7a477779506e3d487a9c530eea4354217c66
     steps:
-      - run: echo "verificacao descartavel"
+      - name: Ensaio de permissoes e backup (so contagens e codigos)
+        shell: bash
+        run: |
+          set +x
+          set -u
+          api() { # metodo caminho [corpo] -> escreve /tmp/b e imprime o codigo HTTP
+            if [ -n "${3:-}" ]; then
+              curl -s -o /tmp/b -w "%{http_code}" -X "$1" -H "Authorization: Bearer $TOK" -H "Content-Type: application/json" -H "Accept: application/json" -d "$3" "$BASE/api/v1$2"
+            else
+              curl -s -o /tmp/b -w "%{http_code}" -X "$1" -H "Authorization: Bearer $TOK" -H "Accept: application/json" "$BASE/api/v1$2"
+            fi
+          }
+          sha() { printf '%s' "$1" | sha256sum | cut -d' ' -f1; }
+
+          echo "token_tamanho_maior_que_zero=$([ -n "$TOK" ] && echo true || echo false)"
+          echo "team_http=$(api GET /teams/current)"
+          echo "projects_http=$(api GET /projects)"; echo "projects_total=$(jq 'length' /tmp/b 2>/dev/null || echo erro)"
+
+          c=$(api GET /applications); echo "applications_http=$c"
+          echo "applications_total=$(jq 'length' /tmp/b 2>/dev/null || echo erro)"
+          APP=$(jq -r '.[0].uuid // empty' /tmp/b 2>/dev/null)
+          echo "app_uuid_confere_hash=$([ -n "$APP" ] && [ "$(sha "$APP")" = "$APP_HASH" ] && echo true || echo false)"
+
+          c=$(api GET /databases); echo "databases_http=$c"
+          echo "databases_total=$(jq 'length' /tmp/b 2>/dev/null || echo erro)"
+          DB=$(jq -r '.[0].uuid // empty' /tmp/b 2>/dev/null)
+          echo "db_uuid_confere_hash=$([ -n "$DB" ] && [ "$(sha "$DB")" = "$DB_HASH" ] && echo true || echo false)"
+
+          if [ "$(sha "${APP:-x}")" = "$APP_HASH" ]; then
+            c=$(api GET "/applications/$APP"); echo "app_get_http=$c"
+            SHA=$(jq -r '.git_commit_sha // empty' /tmp/b 2>/dev/null)
+            echo "git_commit_sha_presente=$([ -n "$SHA" ] && echo true || echo false)"
+            if [ -n "$SHA" ]; then
+              body=$(jq -nc --arg s "$SHA" '{git_commit_sha:$s}')
+              echo "app_patch_idempotente_http=$(api PATCH "/applications/$APP" "$body")"
+            fi
+          fi
+
+          echo "delete_inexistente_http=$(api DELETE /applications/00000000-0000-0000-0000-000000000000)"
+
+          if [ "$(sha "${DB:-x}")" = "$DB_HASH" ]; then
+            c=$(api GET "/databases/$DB/backups"); echo "backups_agendados_http=$c"
+            BK=$(jq -r 'if type=="array" then .[0].uuid else (.data[0].uuid // empty) end // empty' /tmp/b 2>/dev/null)
+            echo "agendamento_presente=$([ -n "$BK" ] && echo true || echo false)"
+            if [ -n "$BK" ]; then
+              c=$(api GET "/databases/$DB/backups/$BK/executions"); antes=$(jq -r '(.executions // .) | length' /tmp/b 2>/dev/null || echo 0)
+              echo "execucoes_antes=$antes"
+              echo "backup_now_http=$(api PATCH "/databases/$DB/backups/$BK" '{"backup_now":true}')"
+              for i in 1 2 3 4 5 6 7 8; do
+                sleep 15
+                api GET "/databases/$DB/backups/$BK/executions" >/dev/null
+                depois=$(jq -r '(.executions // .) | length' /tmp/b 2>/dev/null || echo 0)
+                st=$(jq -r '(.executions // .) | sort_by(.created_at) | last | .status // "sem_status"' /tmp/b 2>/dev/null)
+                case "$st" in running|in_progress|pending|success|failed|sem_status) ;; *) st="outro_literal";; esac
+                echo "tentativa_$i execucoes_depois=$depois status=$st"
+                [ "$st" = "success" ] || [ "$st" = "failed" ] && break
+              done
+              echo "execucao_nova=$([ "$depois" -gt "$antes" ] && echo true || echo false)"
+              echo "tamanho_maior_que_zero=$(jq -r '(.executions // .) | sort_by(.created_at) | last | ((.size // 0) | tonumber) > 0' /tmp/b 2>/dev/null || echo erro)"
+            fi
+          fi
+          echo "fim_ensaio=true"
