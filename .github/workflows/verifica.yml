@@ -1,0 +1,11 @@
+name: verifica
+on:
+  push:
+    branches: [main]
+    paths: ["verifica/**"]
+permissions: {}
+jobs:
+  verifica:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "verificacao descartavel"
